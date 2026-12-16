@@ -407,7 +407,7 @@ const dexpr::FunctionRegistry& eamxx_registry ()
     r.add({.name = "track",
            .desc = "sample nearest model columns at track times and locations",
            .min_positional = 0, .max_positional = 0,
-           .keywords = {{"file",true},{"nclosest",false},{"max_distance",false}},
+           .keywords = {{"file",true},{"nclosest",false},{"max_distance",false},{"output",false}},
            .example = "T_mid.track(file='tracks.nc',nclosest=1)"});
     r.add({.name = "shift",
            .desc = "value at a previous time step; only time=1 is available",
@@ -693,6 +693,9 @@ void translate_method (const Call& call, const ast::Expression& self,
     diag_name = "TrackSampling";
     params.set<std::string>("track_file",track_file);
     params.set<int>("nclosest",nclosest);
+    if (const auto* output = keyword(call,"output")) {
+      params.set<std::string>("output",string_arg(*output,"'output'"));
+    }
     if (const auto* max_distance = keyword(call,"max_distance")) {
       EKAT_REQUIRE_MSG(as<ast::IntegerLiteral>(*max_distance) != nullptr ||
                            as<ast::FloatLiteral>(*max_distance) != nullptr,

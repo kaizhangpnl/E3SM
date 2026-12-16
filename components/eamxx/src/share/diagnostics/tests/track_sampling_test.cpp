@@ -114,13 +114,16 @@ void write_track_file(const std::string& filename, const std::string& calendar,
 std::shared_ptr<AbstractDiagnostic> make_diag(
     const ekat::Comm& comm, const std::shared_ptr<const AbstractGrid>& grid,
     const std::string& file, const int nclosest, const double max_distance,
-    const Field& f)
+    const Field& f, const std::string& output = "value")
 {
   ekat::ParameterList params;
   params.set("grid_name", grid->name());
   params.set<std::string>("field_name", f.name());
   params.set<std::string>("track_file", file);
   params.set<int>("nclosest", nclosest);
+  if (output != "value") {
+    params.set<std::string>("output", output);
+  }
   if (max_distance > 0) {
     params.set<double>("max_distance", max_distance);
   }
@@ -278,6 +281,71 @@ TEST_CASE("track_sampling")
       REQUIRE(times_sampled == std::vector<int>({0, 1, 1, 1, 1, 0}));
     }
   }
+
+  for (const auto cfg : {Config{2, -1}, Config{4, 3.0e6}}) {
+    SECTION("companion outputs nclosest=" + std::to_string(cfg.nclosest) +
+            " max_distance=" + std::to_string(cfg.max_distance)) {
+      REQUIRE_THROWS(make_diag(comm, grid, file, cfg.nclosest,
+                               cfg.max_distance, f2d, "bogus"));
+
+      const std::vector<std::string> kinds = {"obs_lat",   "obs_lon",
+                                              "model_lat", "model_lon",
+                                              "distance",  "gid"};
+      std::vector<std::shared_ptr<AbstractDiagnostic>> diags;
+      for (const auto& kind : kinds) {
+        diags.push_back(make_diag(comm, grid, file, cfg.nclosest,
+                                  cfg.max_distance, f2d, kind));
+        diags.back()->initialize();
+        REQUIRE(diags.back()->get().name() == "f2d_track_" + kind);
+        REQUIRE(diags.back()->get().get_header().get_identifier()
+                    .get_layout().dim(0) ==
+                static_cast<int>(track.size()) * cfg.nclosest);
+      }
+      REQUIRE(diags[4]->get().get_header().get_identifier().get_units() ==
+              ekat::units::m);
+
+      util::TimeStamp start({2000, 1, 1}, {0, 0, 0});
+      for (int step = 0; step < nsteps; ++step) {
+        auto end = start + dt;
+        f2d.get_header().get_tracking().update_time_stamp(end);
+        for (auto& d : diags) {
+          d->init_timestep(start);
+          d->compute(end);
+          d->get().sync_to_host();
+          d->get().get_valid_mask().sync_to_host();
+        }
+        for (int ip = 0; ip < static_cast<int>(track.size()); ++ip) {
+          const auto& p = track[ip];
+          const bool active = step * dt < p.time && p.time <= (step + 1) * dt;
+          const auto expected = reference_columns(
+              p, cfg.nclosest, cfg.max_distance > 0
+                                   ? cfg.max_distance
+                                   : std::numeric_limits<double>::infinity());
+          for (int n = 0; n < cfg.nclosest; ++n) {
+            const int slot = ip * cfg.nclosest + n;
+            const bool valid = active && n < static_cast<int>(expected.size());
+            const auto g = valid ? expected[n] : gid_type{0};
+            const std::vector<double> truth = {
+                p.lat, p.lon, model_lat(g), model_lon(g),
+                distance(p.lat, norm_lon(p.lon), model_lat(g), model_lon(g)),
+                static_cast<double>(g)};
+            for (size_t i = 0; i < kinds.size(); ++i) {
+              const auto v = diags[i]->get().get_view<const Real*, Host>();
+              const auto m =
+                  diags[i]->get().get_valid_mask().get_view<const int*, Host>();
+              REQUIRE(m(slot) == (valid ? 1 : 0));
+              if (valid) {
+                REQUIRE(v(slot) == Approx(truth[i]).margin(1e-6));
+              }
+            }
+          }
+        }
+        start = end;
+      }
+    }
+  }
+
+
 
   scorpio::finalize_subsystem();
 }

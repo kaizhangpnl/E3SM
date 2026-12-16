@@ -197,7 +197,7 @@ void read_track_file(const std::string& filename,
     point.time =
         apply_time_offset(reference_time, raw_times[i] * time_multiplier);
     point.lat = latitudes[i];
-    point.lon = normalize_lon(longitudes[i]);
+    point.lon = longitudes[i];
     if (!context.points.empty()) {
       EKAT_REQUIRE_MSG(context.points.back().time <= point.time,
           "TrackSampling track times must be nondecreasing.\n"
@@ -302,6 +302,8 @@ void compute_track_selection(
       break;
     }
     const auto local_it = local_col_by_gid.find(candidate.gid);
+    context.selected_distance[point_idx].push_back(candidate.distance);
+    context.selected_gid[point_idx].push_back(candidate.gid);
     if (local_it != local_col_by_gid.end()) {
       context.selected_columns[point_idx].emplace_back(local_it->second,
                                                         neighbor);
@@ -340,6 +342,16 @@ TrackSampling::TrackSampling(const ekat::Comm& comm,
 {
   m_field_name = m_params.get<std::string>("field_name");
   m_track_file = m_params.get<std::string>("track_file");
+  m_output_kind = params.isParameter("output")
+                      ? params.get<std::string>("output") : "value";
+  EKAT_REQUIRE_MSG(m_output_kind == "value" || m_output_kind == "obs_lat" ||
+                       m_output_kind == "obs_lon" ||
+                       m_output_kind == "model_lat" ||
+                       m_output_kind == "model_lon" ||
+                       m_output_kind == "distance" || m_output_kind == "gid",
+      "TrackSampling 'output' must be one of: value, obs_lat, obs_lon, "
+      "model_lat, model_lon, distance, gid.\n"
+      " - output: " + m_output_kind + "\n");
   EKAT_REQUIRE_MSG(!m_track_file.empty(),
       "TrackSampling requires a non-empty 'track_file'.\n");
   EKAT_REQUIRE_MSG(m_nclosest > 0,
@@ -385,6 +397,9 @@ void TrackSampling::initialize_impl()
       read_track_file(m_track_file, *m_track_context);
       m_track_context->selected_columns.resize(
           m_track_context->points.size());
+      m_track_context->selected_distance.resize(
+          m_track_context->points.size());
+      m_track_context->selected_gid.resize(m_track_context->points.size());
       m_track_context->selection_ready.assign(
           m_track_context->points.size(), false);
       cache[cache_key] = m_track_context;
@@ -411,15 +426,29 @@ void TrackSampling::initialize_impl()
   EKAT_REQUIRE_MSG(nslots <= std::numeric_limits<int>::max(),
       "TrackSampling output dimension exceeds the supported field extent.\n");
 
-  auto output_layout = field_layout.clone()
-                           .strip_dim(COL)
-                           .prepend_dim(CMP, static_cast<int>(nslots),
-                                        track_dimension_name(
-                                            m_track_context->dimension_name,
-                                            m_track_file));
-  const auto output_name = m_field_name + "_track_sampling";
-  auto output_id = field_id.clone(output_name).reset_layout(output_layout);
-  add_output(output_id);
+  const auto track_dim = track_dimension_name(
+      m_track_context->dimension_name, m_track_file);
+  const bool is_value = m_output_kind == "value";
+  auto output_layout =
+      (is_value ? field_layout : m_grid->get_2d_scalar_layout())
+          .clone()
+          .strip_dim(COL)
+          .prepend_dim(CMP, static_cast<int>(nslots), track_dim);
+  if (is_value) {
+    const auto output_name = m_field_name + "_track_sampling";
+    add_output(field_id.clone(output_name).reset_layout(output_layout));
+  } else {
+    ekat::units::Units units = ekat::units::none;
+    if (m_output_kind.find("lat") != std::string::npos) {
+      units = ekat::units::none.rename("degrees_north");
+    } else if (m_output_kind.find("lon") != std::string::npos) {
+      units = ekat::units::none.rename("degrees_east");
+    } else if (m_output_kind == "distance") {
+      units = ekat::units::m;
+    }
+    add_output(FieldIdentifier(m_field_name + "_track_" + m_output_kind,
+                               output_layout, units, m_grid->name()));
+  }
   get().create_valid_mask(Field::MaskInit::None);
 }
 
@@ -472,6 +501,56 @@ void TrackSampling::compute_impl()
         selected.emplace_back(col, point_idx * m_nclosest + neighbor);
       }
     }
+  }
+
+  if (m_output_kind != "value") {
+    auto result = output.get_view<Real*, Host>();
+    auto result_mask = output_mask.get_view<int*, Host>();
+    const bool is_obs = m_output_kind.rfind("obs_", 0) == 0;
+    if (is_obs) {
+      // Every rank holds the full track, so no reduction is needed. Slots are
+      // valid exactly where a neighbor was selected, matching the value output.
+      for (const auto point_idx : active_points) {
+        const auto& point = m_track_context->points[point_idx];
+        const auto nvalid = m_track_context->selected_distance[point_idx].size();
+        for (size_t n = 0; n < nvalid; ++n) {
+          const int slot = point_idx * m_nclosest + static_cast<int>(n);
+          result(slot) = m_output_kind == "obs_lat" ? point.lat : point.lon;
+          result_mask(slot) = 1;
+        }
+      }
+    } else {
+      auto lat_f = m_grid->get_geometry_data("lat");
+      auto lon_f = m_grid->get_geometry_data("lon");
+      lat_f.sync_to_host();
+      lon_f.sync_to_host();
+      const auto lat = lat_f.get_view<const Real*, Host>();
+      const auto lon = lon_f.get_view<const Real*, Host>();
+      for (const auto& [col, slot] : selected) {
+        const int point_idx = slot / m_nclosest;
+        const int neighbor = slot % m_nclosest;
+        if (m_output_kind == "model_lat") {
+          result(slot) = lat(col);
+        } else if (m_output_kind == "model_lon") {
+          result(slot) = lon(col);
+        } else if (m_output_kind == "distance") {
+          result(slot) = m_track_context->selected_distance[point_idx][neighbor];
+        } else {
+          result(slot) = static_cast<Real>(
+              m_track_context->selected_gid[point_idx][neighbor]);
+        }
+        result_mask(slot) = 1;
+      }
+      const auto size =
+          output.get_header().get_identifier().get_layout().size();
+      m_comm.all_reduce(output.get_internal_view_data<Real, Host>(), size,
+                        MPI_SUM);
+      m_comm.all_reduce(output_mask.get_internal_view_data<int, Host>(), size,
+                        MPI_SUM);
+    }
+    output.sync_to_dev();
+    output_mask.sync_to_dev();
+    return;
   }
 
   const bool has_input_mask = field.has_valid_mask();

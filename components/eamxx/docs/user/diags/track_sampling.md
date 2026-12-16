@@ -13,8 +13,9 @@ Track files must contain one-dimensional `time`, `lat`, and `lon` variables
 along the same dimension. The time variable must have CF-compliant units such
 as `seconds since 2024-01-01 00:00:00`; latitude is in degrees north and
 longitude is in degrees east. The `time` values must be nondecreasing and
-latitudes must be in `[-90, 90]`. Longitudes are normalized before distance
-calculation. Gregorian CF calendars (`standard`, `gregorian`, and
+latitudes must be in `[-90, 90]`. Longitudes may use either the 0-360 or the
+-180-180 convention; distances use the wrapped longitude difference.
+Gregorian CF calendars (`standard`, `gregorian`, and
 `proleptic_gregorian`) are supported; February 29 is valid. `noleap`,
 `365_day`, `360_day`, and other calendars are rejected.
 
@@ -39,3 +40,28 @@ field_names:
   - T_nearby := T_mid.track(file='/path/to/track.nc',
                             nclosest=3, max_distance=50000)
 ```
+
+## Companion outputs
+
+Set `output` to write metadata for the same selection instead of the sampled
+values. Each companion is a separate output, so give it a name:
+
+```yaml
+field_names:
+  - T_track := T_mid.track(file='/path/to/track.nc', nclosest=1)
+  - dist_track := T_mid.track(file='/path/to/track.nc', nclosest=1,
+                              output='distance')
+```
+
+| `output`                 | Contents                                    | Units                       |
+|--------------------------|---------------------------------------------|-----------------------------|
+| `value` (default)        | sampled field values                        | field units                 |
+| `obs_lat`, `obs_lon`     | track latitude and longitude, as in the file | `degrees_north`, `degrees_east` |
+| `model_lat`, `model_lon` | latitude and longitude of the selected column | `degrees_north`, `degrees_east` |
+| `distance`               | great-circle distance to the selected column | `m`                         |
+| `gid`                    | global column ID of the selected column     | none                        |
+
+Companion outputs are 1D over the track dimension, with no level dimension,
+and reuse the cached selection of the value output. A slot is valid wherever a
+neighbor was selected, even where the input field is missing there, so the
+companions describe the sampling geometry independently of field values.
