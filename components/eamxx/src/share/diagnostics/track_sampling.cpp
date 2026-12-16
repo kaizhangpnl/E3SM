@@ -2,7 +2,7 @@
 
 #include "share/scorpio_interface/eamxx_scorpio_interface.hpp"
 
-#include <ekat_mpi_utils.hpp>
+#include <ekat_comm.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -109,6 +109,10 @@ void read_track_file(const std::string& filename,
   using namespace scorpio;
 
   register_file(filename, FileMode::Read);
+  struct FileGuard {
+    const std::string& name;
+    ~FileGuard() { scorpio::release_file(name); }
+  } file_guard{filename};
   EKAT_REQUIRE_MSG(has_var(filename, "time") &&
                        has_var(filename, "lat") &&
                        has_var(filename, "lon"),
@@ -202,7 +206,6 @@ void read_track_file(const std::string& filename,
     }
     context.points.push_back(point);
   }
-  release_file(filename);
 }
 
 void compute_track_selection(
@@ -329,8 +332,10 @@ TrackSampling::TrackSampling(const ekat::Comm& comm,
                              const ekat::ParameterList& params,
                              const std::shared_ptr<const AbstractGrid>& grid)
   : AbstractDiagnostic(comm, params, grid)
-  , m_nclosest(params.get<int>("nclosest", 1))
-  , m_max_distance(params.get<double>("max_distance", 0.0))
+  , m_nclosest(params.isParameter("nclosest")
+                   ? params.get<int>("nclosest") : 1)
+  , m_max_distance(params.isParameter("max_distance")
+                       ? params.get<double>("max_distance") : 0.0)
   , m_has_max_distance(params.isParameter("max_distance"))
 {
   m_field_name = m_params.get<std::string>("field_name");

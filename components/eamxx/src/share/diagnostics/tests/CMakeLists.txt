@@ -139,6 +139,12 @@ if (NOT SCREAM_ONLY_GENERATE_BASELINES)
     SOURCES field_broadcast_test.cpp
   )
 
+  # Test sampling fields along tracks
+  CreateDiagTest(track_sampling
+    SOURCES track_sampling_test.cpp
+    MPI_RANKS 1 ${SCREAM_TEST_MAX_RANKS}
+  )
+
   # Test field_over_dt
   CreateDiagTest(field_over_dt
     SOURCES field_over_dt_test.cpp
