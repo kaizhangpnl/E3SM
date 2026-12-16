@@ -1376,6 +1376,82 @@ def get_file_parameters(caseroot):
     return list(dict.fromkeys(result))
 
 ###############################################################################
+def track_file_paths(expression):
+###############################################################################
+    """
+    Return the quoted 'file=' value of every .track(...) call in an expression.
+
+    The argument span ends at the matching ')', skipping quoted strings, so a
+    parenthesis inside a quoted path does not end it, and file= may follow
+    other keywords.
+
+    >>> track_file_paths("T.track(nclosest=1,file='a(1).nc',output='distance')")
+    ['a(1).nc']
+    >>> track_file_paths("A.track(file='x.nc') + B.track(output='gid', file=\\"y.nc\\")")
+    ['x.nc', 'y.nc']
+    >>> track_file_paths("T_mid*2")
+    []
+    """
+    paths = []
+    for m in re.finditer(r"\.track\s*\(", expression):
+        i = m.end()
+        depth = 1
+        quote = None
+        span_start = i
+        while i < len(expression) and depth > 0:
+            c = expression[i]
+            if quote:
+                if c == quote:
+                    quote = None
+            elif c in "'\"":
+                quote = c
+            elif c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            i += 1
+        args = expression[span_start:i - 1]
+        # file= at a keyword position: start of span, or after a comma
+        for fm in re.finditer(r"(?:^|,)\s*file\s*=\s*(['\"])(.*?)\1", args):
+            paths.append(fm.group(2))
+    return paths
+
+###############################################################################
+def yaml_expressions(content):
+###############################################################################
+    """
+    The expression strings of an output YAML file: field_names and alias values.
+    """
+    expressions = content.get('field_names', [])
+    if expressions is None:
+        expressions = []
+    elif isinstance(expressions, str):
+        expressions = [expressions]
+    else:
+        expressions = list(expressions)
+    aliases = content.get('aliases', {})
+    if isinstance(aliases, dict):
+        expressions += list(aliases.values())
+    return [e for e in expressions if isinstance(e, str)]
+
+###############################################################################
+def yaml_has_track(content):
+###############################################################################
+    """
+    True if any expression in an output YAML file calls .track(...).
+    """
+    return any(re.search(r"\.track\s*\(", e) for e in yaml_expressions(content))
+
+###############################################################################
+def expand_din_loc_root(file_path, case):
+###############################################################################
+    """
+    Expand CIME variables (e.g. ${DIN_LOC_ROOT}) in a path found in an
+    expression, which is not expanded by do_cime_vars_on_yaml_output_files.
+    """
+    return do_cime_vars(file_path, case)
+
+###############################################################################
 def create_input_data_list_file(case,caseroot):
 ###############################################################################
     """
@@ -1406,23 +1482,11 @@ def create_input_data_list_file(case,caseroot):
                     files_to_download += [content['horiz_remap_file']]
                 if 'vertical_remap_file' in content.keys():
                     files_to_download += [content['vertical_remap_file']]
-                expressions = content.get('field_names', [])
-                if expressions is None:
-                    expressions = []
-                elif isinstance(expressions, str):
-                    expressions = [expressions]
-                else:
-                    expressions = list(expressions)
-                aliases = content.get('aliases', {})
-                if isinstance(aliases, dict):
-                    expressions += list(aliases.values())
-                track_file_re = re.compile(
-                    r"\.track\s*\([^)]*\bfile\s*=\s*(['\"])(.*?)\1")
-                for expression in expressions:
-                    if isinstance(expression, str):
-                        files_to_download.extend(
-                            track_file
-                            for _, track_file in track_file_re.findall(expression))
+                track_files = []
+                for expression in yaml_expressions(content):
+                    track_files.extend(track_file_paths(expression))
+                files_to_download.extend(
+                    expand_din_loc_root(f, case) for f in track_files)
 
     input_data_list_file = "{}/Buildconf/scream.input_data_list".format(caseroot)
     if os.path.exists(input_data_list_file):
@@ -1512,16 +1576,22 @@ def do_cime_vars_on_yaml_output_files(case, caseroot):
         # ERS/ERP tests do not work well with INSTANT output. In particular, INSTANT
         # produces an output at t=0, which is not present in the restarted run, and
         # which also causes different timestamp in the file name.
-        # Hence, change default output settings to perform a single AVERAGE step at the end of the run
+        # Hence, change default output settings to perform a single AVERAGE step at the end of the run.
+        # A track stream is the exception: it samples points at their own times, so
+        # coarsening it would drop them. It stays on every step.
         if case.get_value("TESTCASE") in ["ERP", "ERS"] and content['averaging_type'].upper()=="INSTANT":
-            hist_n = int(case.get_value("HIST_N",resolved=True))
-            hist_opt = case.get_value("HIST_OPTION",resolved=True)
-            content['output_control']['frequency'] = hist_n
-            content['output_control']['frequency_units'] = hist_opt
-            content['output_control']['skip_t0_output'] = True
-            print ("ERS/ERP test with INSTANT output detected. Adjusting output control specs:\n")
-            print ("  - setting skip_t0_output=true\n")
-            print ("  - setting freq and freq_units to HIST_N and HIST_OPTION respectively\n")
+            if yaml_has_track(content):
+                print (f"ERS/ERP test with INSTANT track output in {fn.strip()}: "
+                       "the stream stays on every step.\n")
+            else:
+                hist_n = int(case.get_value("HIST_N",resolved=True))
+                hist_opt = case.get_value("HIST_OPTION",resolved=True)
+                content['output_control']['frequency'] = hist_n
+                content['output_control']['frequency_units'] = hist_opt
+                content['output_control']['skip_t0_output'] = True
+                print ("ERS/ERP test with INSTANT output detected. Adjusting output control specs:\n")
+                print ("  - setting skip_t0_output=true\n")
+                print ("  - setting freq and freq_units to HIST_N and HIST_OPTION respectively\n")
 
         # If frequency_units is not nsteps, verify that we don't request
         # a frequency faster than the model timestep
