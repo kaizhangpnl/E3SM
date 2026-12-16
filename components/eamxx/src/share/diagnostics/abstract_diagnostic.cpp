@@ -204,6 +204,8 @@ void AbstractDiagnostic::compute (const util::TimeStamp& ts)
   // One timer per diagnostic class (not per instance)
   const std::string timer_name = "EAMxx::diag::" + name();
   start_timer(timer_name);
+  // Set before compute_impl, so that it can read the time of this evaluation
+  m_last_eval_ts = ts;
   compute_impl ();
   stop_timer(timer_name);
 
@@ -211,7 +213,6 @@ void AbstractDiagnostic::compute (const util::TimeStamp& ts)
   for (auto& [n,f] : m_outputs) {
     f.get_header().get_tracking().update_time_stamp(ts);
   }
-  m_last_eval_ts = ts;
   m_last_eval_ts_hash = tsh;
 }
 

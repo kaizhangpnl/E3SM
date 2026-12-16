@@ -814,6 +814,8 @@ TEST_CASE ("io_track_sampling_stream")
     scorpio::define_var(track_file,"lon", {"obs"},"double");
     scorpio::set_attribute(track_file,"time","units",
         std::string("seconds since 2023-01-01 00:00:00"));
+    scorpio::set_attribute(track_file,"lat","units",std::string("degrees_north"));
+    scorpio::set_attribute(track_file,"lon","units",std::string("degrees_east"));
     scorpio::enddef(track_file);
     std::vector<double> times = {1,2,3};
     std::vector<double> lats  = {0,30,-45};

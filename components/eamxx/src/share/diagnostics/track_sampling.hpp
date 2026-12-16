@@ -14,17 +14,22 @@ class TrackSampling : public AbstractDiagnostic {
 public:
   struct TrackPoint {
     util::TimeStamp time;
+    // Seconds from the CF reference time in the file, before any offset is applied
+    double file_time_seconds;
     Real lat;
     Real lon;
   };
 
   struct TrackContext {
     std::string dimension_name;
+    std::string time_units;
     std::vector<TrackPoint> points;
+    // Per point: (local column, slot offset k), for columns owned by this rank
     std::vector<std::vector<std::pair<int, int>>> selected_columns;
-    // Global neighbors of each point sorted by (distance, gid); same on all ranks
+    // Global neighbors of each point, sorted by (distance, gid). Identical on all ranks.
     std::vector<std::vector<double>> selected_distance;
     std::vector<std::vector<AbstractGrid::gid_type>> selected_gid;
+    // A point is ready once its neighbor list is complete. Lists are committed only then.
     std::vector<bool> selection_ready;
     std::mutex selection_mutex;
   };

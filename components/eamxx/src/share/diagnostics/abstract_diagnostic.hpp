@@ -126,6 +126,7 @@ protected:
   virtual void initialize_impl () { /* Nothing to do */ }
 
   // Derived classes implement this to compute the output from the inputs.
+  // While it runs, m_last_eval_ts holds the timestamp of this evaluation.
   virtual void compute_impl () = 0;
 
   // Declare an output field. A diag with one output calls this once, in its

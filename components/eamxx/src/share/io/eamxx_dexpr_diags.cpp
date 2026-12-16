@@ -694,7 +694,8 @@ void translate_method (const Call& call, const ast::Expression& self,
     params.set<std::string>("track_file",track_file);
     params.set<int>("nclosest",nclosest);
     if (const auto* output = keyword(call,"output")) {
-      params.set<std::string>("output",string_arg(*output,"'output'"));
+      params.set<std::string>("output",choice_arg(*output,"'output'",
+          {"value","obs_lat","obs_lon","obs_time","model_lat","model_lon","distance","gid"}));
     }
     if (const auto* max_distance = keyword(call,"max_distance")) {
       EKAT_REQUIRE_MSG(as<ast::IntegerLiteral>(*max_distance) != nullptr ||

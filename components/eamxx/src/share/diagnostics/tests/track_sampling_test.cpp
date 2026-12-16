@@ -6,6 +6,7 @@
 #include "share/scorpio_interface/eamxx_scorpio_interface.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -94,6 +95,10 @@ void write_track_file(const std::string& filename, const std::string& calendar,
   scorpio::define_var(filename, "lon", {"obs"}, "double");
   scorpio::set_attribute(filename, "time", "units",
                          std::string("seconds since 2000-01-01 00:00:10"));
+  scorpio::set_attribute(filename, "lat", "units",
+                         std::string("degrees_north"));
+  scorpio::set_attribute(filename, "lon", "units",
+                         std::string("degrees_east"));
   if (!calendar.empty()) {
     scorpio::set_attribute(filename, "time", "calendar", calendar);
   }
@@ -127,6 +132,24 @@ std::shared_ptr<AbstractDiagnostic> make_diag(
   if (max_distance > 0) {
     params.set<double>("max_distance", max_distance);
   }
+  auto diag = DiagnosticFactory::instance().create("TrackSampling", comm,
+                                                   params, grid);
+  diag->set_input_field(f);
+  return diag;
+}
+
+// Like make_diag, but names the output as dexpr does (output_field_name)
+std::shared_ptr<AbstractDiagnostic> make_named_diag(
+    const ekat::Comm& comm, const std::shared_ptr<const AbstractGrid>& grid,
+    const std::string& file, const int nclosest, const Field& f,
+    const std::string& output_name)
+{
+  ekat::ParameterList params;
+  params.set("grid_name", grid->name());
+  params.set<std::string>("field_name", f.name());
+  params.set<std::string>("track_file", file);
+  params.set<int>("nclosest", nclosest);
+  params.set<std::string>("output_field_name", output_name);
   auto diag = DiagnosticFactory::instance().create("TrackSampling", comm,
                                                    params, grid);
   diag->set_input_field(f);
@@ -183,6 +206,133 @@ TEST_CASE("track_sampling")
     }
     f3d.sync_to_dev();
     f2d.sync_to_dev();
+  }
+
+  SECTION("layout names distinguish nclosest") {
+    auto d1 = make_diag(comm, grid, file, 1, -1, f2d);
+    auto d3 = make_diag(comm, grid, file, 3, -1, f2d);
+    auto d1b = make_diag(comm, grid, file, 1, -1, f3d);
+    d1->initialize();
+    d3->initialize();
+    d1b->initialize();
+    const auto n1 = d1->get().get_header().get_identifier().get_layout().name(0);
+    const auto n3 = d3->get().get_header().get_identifier().get_layout().name(0);
+    const auto n1b = d1b->get().get_header().get_identifier().get_layout().name(0);
+    // Same file and nclosest share one dimension; a different nclosest does not
+    REQUIRE(n1 != n3);
+    REQUIRE(n1 == n1b);
+  }
+
+  SECTION("two tracks of one field keep distinct names") {
+    // dexpr names each output after its expression, so two tracks of one field
+    // with different files must not publish under the same name
+    const std::string file2 = "track_sampling_test_track2.nc";
+    write_track_file(file2, "", comm);
+    auto a = make_named_diag(comm, grid, file, 1, f2d, "Tt := f2d.track(1)");
+    auto b = make_named_diag(comm, grid, file2, 3, f2d, "Tt3 := f2d.track(3)");
+    a->initialize();
+    b->initialize();
+    REQUIRE(a->get().name() == "Tt := f2d.track(1)");
+    REQUIRE(b->get().name() == "Tt3 := f2d.track(3)");
+  }
+
+  SECTION("rank-1 mask: 2 on a selected column gives 1, 0 gives 0") {
+    // Track point 1 is at (0, 22.5), active in step 0. Its closest column is the
+    // reference neighbor gid_a; the second neighbor is gid_b. The input mask is
+    // 2 on gid_a (must become 1) and 0 on gid_b (must stay 0).
+    const auto ref = reference_columns(track[1], 2,
+                                       std::numeric_limits<double>::infinity());
+    REQUIRE(ref.size() == 2);
+    const gid_type gid_a = ref[0];
+    const gid_type gid_b = ref[1];
+
+    Field masked(FieldIdentifier("f2d_masked", grid->get_2d_scalar_layout(),
+                                 K, grid->name()));
+    masked.allocate_view();
+    masked.create_valid_mask(Field::MaskInit::None);
+    {
+      auto v = masked.get_view<Real*, Host>();
+      auto m = masked.get_valid_mask().get_view<int*, Host>();
+      for (int i = 0; i < nlcols; ++i) {
+        v(i) = field_value(gids(i), 0);
+        m(i) = gids(i) == gid_a ? 2 : (gids(i) == gid_b ? 0 : 1);
+      }
+      masked.sync_to_dev();
+      masked.get_valid_mask().sync_to_dev();
+    }
+    util::TimeStamp start({2000, 1, 1}, {0, 0, 0});
+    util::TimeStamp end = start + dt;
+    masked.get_header().get_tracking().update_time_stamp(end);
+
+    // nclosest=2 so both neighbors occupy slots of point 1
+    auto diag = make_diag(comm, grid, file, 2, -1, masked);
+    diag->initialize();
+    diag->init_timestep(start);
+    diag->compute(end);
+    diag->get().sync_to_host();
+    diag->get().get_valid_mask().sync_to_host();
+    const auto mv = diag->get().get_valid_mask().get_view<const int*, Host>();
+    // Slot 2 is point 1, neighbor 0 (gid_a); slot 3 is point 1, neighbor 1 (gid_b)
+    REQUIRE(mv(2) == 1);
+    REQUIRE(mv(3) == 0);
+  }
+
+  SECTION("stale input stamp: step-end point is still sampled") {
+    // The input field keeps its start-of-step stamp, so only the compute() time
+    // tells the window where the step ends. Point at time 10 (end of step 0) must
+    // be sampled, not dropped.
+    Field stale(FieldIdentifier("f2d_stale", grid->get_2d_scalar_layout(),
+                                K, grid->name()));
+    stale.allocate_view();
+    {
+      auto v = stale.get_view<Real*, Host>();
+      for (int i = 0; i < nlcols; ++i) {
+        v(i) = field_value(gids(i), 0);
+      }
+      stale.sync_to_dev();
+    }
+    stale.get_header().get_tracking().update_time_stamp(
+        util::TimeStamp({2000, 1, 1}, {0, 0, 0}));
+    auto diag = make_diag(comm, grid, file, 1, -1, stale);
+    diag->initialize();
+    util::TimeStamp start({2000, 1, 1}, {0, 0, 0});
+    util::TimeStamp end = start + dt;
+    diag->init_timestep(start);
+    diag->compute(end);
+    diag->get().sync_to_host();
+    diag->get().get_valid_mask().sync_to_host();
+    const auto mv = diag->get().get_valid_mask().get_view<const int*, Host>();
+    // Track point 1 (time 10) is the first point in (0, 10]: slot 1 must be valid
+    REQUIRE(mv(1) == 1);
+  }
+
+  SECTION("rejects track coordinates that are not degrees") {
+    const std::string nounits_file = "track_sampling_test_nounits.nc";
+    const std::string radians_file = "track_sampling_test_radians.nc";
+    for (const auto& [path, lat_units] :
+         std::vector<std::pair<std::string, std::string>>{
+             {nounits_file, ""}, {radians_file, "radians"}}) {
+      scorpio::register_file(path, scorpio::FileMode::Write);
+      scorpio::define_dim(path, "obs", 1);
+      scorpio::define_var(path, "time", {"obs"}, "double");
+      scorpio::define_var(path, "lat", {"obs"}, "double");
+      scorpio::define_var(path, "lon", {"obs"}, "double");
+      scorpio::set_attribute(path, "time", "units",
+                             std::string("seconds since 2000-01-01 00:00:00"));
+      if (!lat_units.empty()) {
+        scorpio::set_attribute(path, "lat", "units", lat_units);
+      }
+      scorpio::set_attribute(path, "lon", "units", std::string("degrees_east"));
+      scorpio::enddef(path);
+      double t = 1, la = 0, lo = 0;
+      scorpio::write_var(path, "time", &t);
+      scorpio::write_var(path, "lat", &la);
+      scorpio::write_var(path, "lon", &lo);
+      scorpio::release_file(path);
+    }
+    comm.barrier();
+    REQUIRE_THROWS(make_diag(comm, grid, nounits_file, 1, -1, f2d)->initialize());
+    REQUIRE_THROWS(make_diag(comm, grid, radians_file, 1, -1, f2d)->initialize());
   }
 
   SECTION("rejects invalid configuration") {
@@ -290,7 +440,8 @@ TEST_CASE("track_sampling")
 
       const std::vector<std::string> kinds = {"obs_lat",   "obs_lon",
                                               "model_lat", "model_lon",
-                                              "distance",  "gid"};
+                                              "distance",  "gid",
+                                              "obs_time"};
       std::vector<std::shared_ptr<AbstractDiagnostic>> diags;
       for (const auto& kind : kinds) {
         diags.push_back(make_diag(comm, grid, file, cfg.nclosest,
@@ -328,7 +479,8 @@ TEST_CASE("track_sampling")
             const std::vector<double> truth = {
                 p.lat, p.lon, model_lat(g), model_lon(g),
                 distance(p.lat, norm_lon(p.lon), model_lat(g), model_lon(g)),
-                static_cast<double>(g)};
+                static_cast<double>(g),
+                p.time - file_epoch_shift};
             for (size_t i = 0; i < kinds.size(); ++i) {
               const auto v = diags[i]->get().get_view<const Real*, Host>();
               const auto m =
@@ -348,6 +500,15 @@ TEST_CASE("track_sampling")
 
 
   scorpio::finalize_subsystem();
+  // Remove the track files written by this test, on rank 0 only
+  comm.barrier();
+  if (comm.am_i_root()) {
+    for (const auto& path : {file, noleap_file, std::string("track_sampling_test_track2.nc"),
+                             std::string("track_sampling_test_nounits.nc"),
+                             std::string("track_sampling_test_radians.nc")}) {
+      std::remove(path.c_str());
+    }
+  }
 }
 
 }  // namespace scream
