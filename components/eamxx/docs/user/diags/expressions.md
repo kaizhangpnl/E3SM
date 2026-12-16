@@ -40,6 +40,9 @@ diagnostics use but that are not written), need no name of their own.
 | `>`, `>=`, `<`, `<=`, `==`, `!=` | comparison, **only** inside `where(..)` |
 | `( )` | grouping |
 
+For sampling model columns along a satellite, aircraft, or ship track, see
+[track sampling](track_sampling.md).
+
 Operands may be fields, other expressions, named physical constants (`Rgas`,
 `P0`, ...), or numeric literals. Constant names are not case sensitive. An
 operand that names both a constant and a field (including a name introduced

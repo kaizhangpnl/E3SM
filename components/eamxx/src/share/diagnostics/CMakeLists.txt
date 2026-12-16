@@ -31,6 +31,7 @@ add_library (eamxx_diagnostics
   vert_derivative.cpp
   zonal_avg.cpp
   conditional_sampling.cpp
+  track_sampling.cpp
   unary_math.cpp
   field_pow.cpp
 )

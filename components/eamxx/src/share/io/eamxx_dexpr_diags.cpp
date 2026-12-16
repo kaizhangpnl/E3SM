@@ -10,6 +10,7 @@
 
 #include <ekat_assert.hpp>
 
+#include <cmath>
 #include <map>
 #include <string>
 #include <type_traits>
@@ -403,6 +404,11 @@ const dexpr::FunctionRegistry& eamxx_registry ()
            .min_positional = 0, .max_positional = 0,
            .keywords = {{"bins",true}},
            .example = "T_mid.zonal_mean(bins=20)"});
+    r.add({.name = "track",
+           .desc = "sample nearest model columns at track times and locations",
+           .min_positional = 0, .max_positional = 0,
+           .keywords = {{"file",true},{"nclosest",false},{"max_distance",false}},
+           .example = "T_mid.track(file='tracks.nc',nclosest=1)"});
     r.add({.name = "shift",
            .desc = "value at a previous time step; only time=1 is available",
            .min_positional = 0, .max_positional = 0,
@@ -672,6 +678,33 @@ void translate_method (const Call& call, const ast::Expression& self,
         " - bins: " + std::to_string(bins) + "\n");
     diag_name = "ZonalAvg";
     params.set<std::string>("number_of_zonal_bins",std::to_string(bins));
+    return;
+  }
+
+  if (call.name=="track") {
+    const auto track_file = string_arg(*keyword(call,"file"),"'file'");
+    const auto* nclosest_arg = keyword(call,"nclosest");
+    const auto nclosest =
+        nclosest_arg == nullptr ? 1 : int_arg(*nclosest_arg,"'nclosest'");
+    EKAT_REQUIRE_MSG(nclosest > 0,
+        "Error! track() needs a positive 'nclosest'.\n"
+        " - expression: " + ast::to_string(self) + "\n");
+
+    diag_name = "TrackSampling";
+    params.set<std::string>("track_file",track_file);
+    params.set<int>("nclosest",nclosest);
+    if (const auto* max_distance = keyword(call,"max_distance")) {
+      EKAT_REQUIRE_MSG(as<ast::IntegerLiteral>(*max_distance) != nullptr ||
+                           as<ast::FloatLiteral>(*max_distance) != nullptr,
+          "Error! track() 'max_distance' must be a numeric literal in meters.\n"
+          " - expression: " + ast::to_string(self) + "\n");
+      const auto distance = std::stod(literal_str(*max_distance));
+      EKAT_REQUIRE_MSG(std::isfinite(distance) && distance > 0.0,
+          "Error! track() 'max_distance' must be a positive finite distance "
+          "in meters.\n"
+          " - expression: " + ast::to_string(self) + "\n");
+      params.set<double>("max_distance",distance);
+    }
     return;
   }
 

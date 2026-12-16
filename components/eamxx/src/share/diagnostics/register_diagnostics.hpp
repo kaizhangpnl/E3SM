@@ -31,6 +31,7 @@
 #include "vert_derivative.hpp"
 #include "zonal_avg.hpp"
 #include "conditional_sampling.hpp"
+#include "track_sampling.hpp"
 #include "binary_op.hpp"
 #include "histogram.hpp"
 #include "unary_math.hpp"
@@ -69,6 +70,7 @@ inline void register_diagnostics () {
   diag_factory.register_product("VertDerivative",&create_diagnostic<VertDerivative>);
   diag_factory.register_product("ZonalAvg",&create_diagnostic<ZonalAvg>);
   diag_factory.register_product("ConditionalSampling",&create_diagnostic<ConditionalSampling>);
+  diag_factory.register_product("TrackSampling",&create_diagnostic<TrackSampling>);
   diag_factory.register_product("BinaryOp", &create_diagnostic<BinaryOp>);
   diag_factory.register_product("Histogram",&create_diagnostic<Histogram>);
   diag_factory.register_product("UnaryMath",&create_diagnostic<UnaryMath>);

@@ -1406,6 +1406,23 @@ def create_input_data_list_file(case,caseroot):
                     files_to_download += [content['horiz_remap_file']]
                 if 'vertical_remap_file' in content.keys():
                     files_to_download += [content['vertical_remap_file']]
+                expressions = content.get('field_names', [])
+                if expressions is None:
+                    expressions = []
+                elif isinstance(expressions, str):
+                    expressions = [expressions]
+                else:
+                    expressions = list(expressions)
+                aliases = content.get('aliases', {})
+                if isinstance(aliases, dict):
+                    expressions += list(aliases.values())
+                track_file_re = re.compile(
+                    r"\.track\s*\([^)]*\bfile\s*=\s*(['\"])(.*?)\1")
+                for expression in expressions:
+                    if isinstance(expression, str):
+                        files_to_download.extend(
+                            track_file
+                            for _, track_file in track_file_re.findall(expression))
 
     input_data_list_file = "{}/Buildconf/scream.input_data_list".format(caseroot)
     if os.path.exists(input_data_list_file):
