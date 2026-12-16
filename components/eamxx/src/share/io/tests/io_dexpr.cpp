@@ -755,4 +755,153 @@ TEST_CASE ("io_aliases_in_streams")
   scorpio::finalize_subsystem();
 }
 
+TEST_CASE ("io_track_sampling_stream")
+{
+  // A track diagnostic through an output stream. The value and its companions
+  // come from the same selection, and each track point is valid only in the
+  // step that contains its time.
+  using namespace ShortFieldTagsNames;
+  using namespace ekat::units;
+
+  register_diagnostics();
+  ekat::Comm comm(MPI_COMM_WORLD);
+  scorpio::init_subsystem(comm);
+
+  // Columns on a lattice that depends only on the gid, so the nearest column
+  // to each track point can be worked out by hand (see expected_gid below)
+  const std::string geo_file = "io_track_sampling_geo.nc";
+  {
+    scorpio::register_file(geo_file,scorpio::FileMode::Write);
+    scorpio::define_dim(geo_file,"ncol",ncols);
+    scorpio::define_var(geo_file,"lat",{"ncol"},"double");
+    scorpio::define_var(geo_file,"lon",{"ncol"},"double");
+    scorpio::enddef(geo_file);
+    std::vector<double> lat_g(ncols), lon_g(ncols);
+    for (int g=0; g<ncols; ++g) {
+      lat_g[g] = 20.0*g - 50.0;
+      lon_g[g] = 60.0*g;
+    }
+    scorpio::write_var(geo_file,"lat",lat_g.data());
+    scorpio::write_var(geo_file,"lon",lon_g.data());
+    scorpio::release_file(geo_file);
+    comm.barrier();
+  }
+
+  ekat::ParameterList gm_params;
+  gm_params.set<std::string>("geo_data_source","IC_FILE");
+  gm_params.set<std::string>("ic_filename",geo_file);
+  gm_params.set("grids_names",std::vector<std::string>{"point_grid"});
+  auto& pl = gm_params.sublist("point_grid");
+  pl.set("type",std::string("point_grid"));
+  pl.set("number_of_global_columns",ncols);
+  pl.set("number_of_vertical_levels",nlevs);
+  pl.set("gid_base",0);
+  auto gm = create_mesh_free_grids_manager(comm,gm_params);
+  gm->build_grids();
+  auto grid = gm->get_grid("point_grid");
+  const auto gname = grid->name();
+  util::TimeStamp t0({2023,1,1},{0,0,0});
+  auto fm = create_test_fm(gm,grid,t0);
+
+  // One point per step, each at a step end, so each is active exactly once
+  constexpr int npts = 3;
+  const std::string track_file = "io_track_sampling_track.nc";
+  {
+    scorpio::register_file(track_file,scorpio::FileMode::Write);
+    scorpio::define_dim(track_file,"obs",npts);
+    scorpio::define_var(track_file,"time",{"obs"},"double");
+    scorpio::define_var(track_file,"lat", {"obs"},"double");
+    scorpio::define_var(track_file,"lon", {"obs"},"double");
+    scorpio::set_attribute(track_file,"time","units",
+        std::string("seconds since 2023-01-01 00:00:00"));
+    scorpio::enddef(track_file);
+    std::vector<double> times = {1,2,3};
+    std::vector<double> lats  = {0,30,-45};
+    std::vector<double> lons  = {10,200,300};
+    scorpio::write_var(track_file,"time",times.data());
+    scorpio::write_var(track_file,"lat", lats.data());
+    scorpio::write_var(track_file,"lon", lons.data());
+    scorpio::release_file(track_file);
+    comm.barrier();
+  }
+
+  const std::string prefix = "io_track_sampling";
+  const std::string trk = "file='" + track_file + "',nclosest=1";
+  auto params = output_params(prefix,gname,
+      {
+        "Tt := T_mid.track(" + trk + ")",
+        "Tt_dist := T_mid.track(" + trk + ",output='distance')",
+        "Tt_gid := T_mid.track(" + trk + ",output='gid')",
+      });
+
+  const int dt = 1;
+  const int nsteps = npts;
+  auto t = t0;
+  {
+  OutputManager om;
+  om.initialize(comm,params,t0,false);
+  om.setup(fm,gm->get_grid_names());
+
+  const auto gids = grid->get_dofs_gids().get_view<const AbstractGrid::gid_type*,Host>();
+  const int nlocal = grid->get_num_local_dofs();
+  for (int n=1; n<=nsteps; ++n) {
+    om.init_timestep(t,dt);
+    t += dt;
+
+    // Each column's temperature encodes its global ID and the step
+    auto T_mid = fm->get_field("T_mid");
+    auto T_h = T_mid.get_view<Real**,Host>();
+    for (int i=0; i<nlocal; ++i) {
+      for (int k=0; k<nlevs; ++k) {
+        T_h(i,k) = 10*gids(i) + k + 100*n;
+      }
+    }
+    T_mid.sync_to_dev();
+    T_mid.get_header().get_tracking().update_time_stamp(t);
+
+    om.run(t);
+  }
+  om.finalize();
+  }
+
+  // Record r is the step ending at r+1, so only track point r is active
+  const auto filename = prefix + ".INSTANT.nsteps_x1.np" +
+                        std::to_string(comm.size()) + "." + (t0+dt).to_string() + ".nc";
+  scorpio::register_file(filename,scorpio::Read);
+  REQUIRE (scorpio::has_var(filename,"Tt"));
+  REQUIRE (scorpio::has_var(filename,"Tt_dist"));
+  REQUIRE (scorpio::has_var(filename,"Tt_gid"));
+  constexpr auto fv = constants::fill_value<Real>;
+  // Nearest column to each point: great-circle distances of about 51, 27 and
+  // 40 degrees, and the next-nearest column is at least 5 degrees farther
+  const std::vector<Real> expected_gid = {0,3,0};
+  for (int r=0; r<nsteps; ++r) {
+    std::vector<Real> tt(npts*nlevs), dist(npts), gid(npts);
+    scorpio::read_var(filename,"Tt",tt.data(),r);
+    scorpio::read_var(filename,"Tt_dist",dist.data(),r);
+    scorpio::read_var(filename,"Tt_gid",gid.data(),r);
+    for (int p=0; p<npts; ++p) {
+      if (p==r) {
+        REQUIRE (gid[p]==expected_gid[p]);
+        // Half the circumference of the Earth, in meters, bounds the distance
+        REQUIRE (dist[p]>=0);
+        REQUIRE (dist[p]<2.1e7);
+        // The value comes from the column named by the gid companion
+        for (int k=0; k<nlevs; ++k) {
+          REQUIRE (tt[p*nlevs+k]==10*gid[p]+k+100*(r+1));
+        }
+      } else {
+        REQUIRE (gid[p]==fv);
+        REQUIRE (dist[p]==fv);
+        for (int k=0; k<nlevs; ++k) {
+          REQUIRE (tt[p*nlevs+k]==fv);
+        }
+      }
+    }
+  }
+  scorpio::release_file(filename);
+
+  scorpio::finalize_subsystem();
+}
+
 } // namespace scream
