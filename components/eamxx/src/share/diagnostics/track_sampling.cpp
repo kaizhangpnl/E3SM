@@ -81,6 +81,28 @@ double haversine_distance(double lat1, double lon1, double lat2, double lon2)
   return 2.0 * earth_radius_m * std::asin(std::sqrt(std::min(1.0, a)));
 }
 
+util::TimeStamp apply_time_offset(const util::TimeStamp& reference,
+                                  const double offset)
+{
+  EKAT_REQUIRE_MSG(std::isfinite(offset),
+      "TrackSampling time offset is outside the supported range.\n");
+  auto result = reference;
+  if (offset >= 0.0) {
+    result += offset;
+  } else {
+    const double seconds_back = std::ceil(-offset);
+    EKAT_REQUIRE_MSG(seconds_back <= std::numeric_limits<int>::max(),
+        "TrackSampling time offset is outside the supported range.\n");
+    const auto whole_seconds = static_cast<int>(seconds_back);
+    result = result - whole_seconds;
+    const double remainder = seconds_back + offset;
+    if (remainder > 0.0) {
+      result += remainder;
+    }
+  }
+  return result;
+}
+
 void read_track_file(const std::string& filename,
                      TrackSampling::TrackContext& context)
 {
@@ -168,8 +190,8 @@ void read_track_file(const std::string& filename,
         " - latitude: " + std::to_string(latitudes[i]) + "\n");
 
     TrackSampling::TrackPoint point;
-    point.time = reference_time;
-    point.time += raw_times[i] * time_multiplier;
+    point.time =
+        apply_time_offset(reference_time, raw_times[i] * time_multiplier);
     point.lat = latitudes[i];
     point.lon = normalize_lon(longitudes[i]);
     if (!context.points.empty()) {
@@ -373,6 +395,9 @@ void TrackSampling::initialize_impl()
       "dimension is 'COL'.\n"
       " - field name: " + field.name() + "\n"
       " - field layout: " + field_layout.to_string() + "\n");
+  EKAT_REQUIRE_MSG(field.data_type() == DataType::RealType,
+      "TrackSampling requires a real-valued input field.\n"
+      " - field name: " + field.name() + "\n");
   EKAT_REQUIRE_MSG(field_layout.dim(COL) == m_grid->get_num_local_dofs(),
       "TrackSampling input field and grid have different local column counts.\n");
 

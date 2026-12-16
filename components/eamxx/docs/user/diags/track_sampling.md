@@ -1,7 +1,8 @@
 # Sampling fields along tracks
 
 The `track()` diagnostic samples the nearest model columns at the track points
-whose times fall in the current model step. Give the expression an output name:
+whose times fall in the current model step. The input must be a real-valued
+field whose first dimension is `COL`. Give the expression an output name:
 
 ```yaml
 field_names:
